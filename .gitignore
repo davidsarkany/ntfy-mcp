@@ -1,0 +1,4 @@
+.env
+/ntfy-mcp
+*.exe
+/dist/

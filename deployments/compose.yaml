@@ -1,0 +1,20 @@
+services:
+  ntfy-mcp:
+    image: ghcr.io/davidsarkany/ntfy-mcp:latest
+    # To build from source instead of pulling the image, replace "image" with:
+    # build:
+    #   context: ..
+    #   dockerfile: build/package/Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 25s
+    env_file: .env
+    # Only reachable from this host. Point your reverse proxy at http://127.0.0.1:8080
+    # and let it terminate HTTPS. If the proxy runs in Docker, remove "ports" and put
+    # both containers on a shared network instead.
+    ports:
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
