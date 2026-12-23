@@ -34,6 +34,9 @@ jobs:
             echo "These files need gofmt:"; echo "$unformatted"; exit 1
           fi
 
+      - name: Check that go.mod and go.sum are tidy
+        run: go mod tidy -diff
+
       - name: Vet
         run: go vet ./...
 
@@ -43,9 +46,24 @@ jobs:
       - name: Check for known vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
+  test-oldest-go:
+    name: Test with the oldest supported Go
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.25.x # keep in line with go.mod and README.md
+
+      - name: Test
+        run: go test ./...
+
   image:
     name: Docker image
-    needs: test
+    needs: [test, test-oldest-go]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -56,6 +74,26 @@ jobs:
           persist-credentials: false
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build for the smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: build/package/Dockerfile
+          load: true
+          tags: ntfy-mcp:smoke
+          cache-from: type=gha
+
+      - name: Smoke test
+        run: |
+          docker run -d --name smoke --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            -e MCP_AUTH_TOKEN="$(openssl rand -hex 32)" -e NTFY_DEFAULT_TOPIC=smoke ntfy-mcp:smoke
+          for _ in $(seq 10); do
+            if docker exec smoke /ntfy-mcp healthcheck; then exit 0; fi
+            sleep 1
+          done
+          docker logs smoke
+          exit 1
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'
