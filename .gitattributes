@@ -1,0 +1,2 @@
+# LF everywhere, also in Windows checkouts: gofmt and the Linux image expect it.
+* text=auto eol=lf
