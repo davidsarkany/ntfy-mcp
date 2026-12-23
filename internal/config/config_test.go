@@ -70,6 +70,9 @@ func TestLoadErrors(t *testing.T) {
 		{"credentials in URL", map[string]string{"NTFY_BASE_URL": "https://user:pw@ntfy.example.com"}, "must not contain credentials"},
 		{"query in URL", map[string]string{"NTFY_BASE_URL": "https://ntfy.example.com/?x=1"}, "must not contain a query"},
 		{"bad bool", map[string]string{"NTFY_ALLOW_HTTP": "maybe"}, "NTFY_ALLOW_HTTP"},
+		{"line break in token", map[string]string{"MCP_AUTH_TOKEN": testToken + "\n" + testToken}, "MCP_AUTH_TOKEN contains a line break"},
+		{"byte order mark in token", map[string]string{"MCP_AUTH_TOKEN": "\ufeff" + testToken}, "MCP_AUTH_TOKEN contains a line break, a byte order mark"},
+		{"line break in ntfy token", map[string]string{"NTFY_AUTH_TOKEN": "tk_a\ntk_b"}, "NTFY_AUTH_TOKEN contains a line break"},
 		{"token and file", map[string]string{"MCP_AUTH_TOKEN_FILE": "/nonexistent"}, "set either MCP_AUTH_TOKEN or MCP_AUTH_TOKEN_FILE"},
 	}
 	for _, tt := range tests {

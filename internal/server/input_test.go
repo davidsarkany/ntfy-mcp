@@ -21,6 +21,7 @@ func TestValidateInput(t *testing.T) {
 	}{
 		{"minimal", ok(func(*publishInput) {}), ""},
 		{"empty message", publishInput{}, "message must not be empty"},
+		{"blank message", publishInput{Message: " \n\t"}, "only whitespace"},
 		{"message at limit", ok(func(in *publishInput) { in.Message = strings.Repeat("a", maxMessageBytes) }), ""},
 		{"message too long in bytes", ok(func(in *publishInput) { in.Message = strings.Repeat("é", maxMessageBytes/2+1) }), "longer than 4096 bytes"},
 		{"bad topic", ok(func(in *publishInput) { in.Topic = "a/b" }), "topic must be"},
@@ -35,6 +36,9 @@ func TestValidateInput(t *testing.T) {
 		{"click over character limit", ok(func(in *publishInput) { in.Click = urlAtLimit + "é" }), "click must be"},
 		{"attach at character limit", ok(func(in *publishInput) { in.Attach = urlAtLimit }), ""},
 		{"attach over character limit", ok(func(in *publishInput) { in.Attach = urlAtLimit + "é" }), "attach must be"},
+		{"attach with filename", ok(func(in *publishInput) { in.Attach, in.Filename = "https://example.com/a", "a.txt" }), ""},
+		{"filename without attach", ok(func(in *publishInput) { in.Filename = "a.txt" }), "filename needs attach"},
+		{"timezone too long", ok(func(in *publishInput) { in.Timezone = strings.Repeat("x", maxTimezoneChars+1) }), "timezone is longer"},
 		{"click mailto", ok(func(in *publishInput) { in.Click = "mailto:a@example.com" }), ""},
 		{"click intent", ok(func(in *publishInput) { in.Click = "intent://x#Intent;end" }), "click must be"},
 		{"click http", ok(func(in *publishInput) { in.Click = "http://example.com" }), "click must be"},

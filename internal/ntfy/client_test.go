@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestPublishSuccess(t *testing.T) {
@@ -41,6 +44,120 @@ func TestPublishSuccess(t *testing.T) {
 	}
 	if got.body.Topic != "t" || got.body.Message != "hello" || got.body.Priority != 4 || len(got.body.Actions) != 1 {
 		t.Errorf("body = %+v", got.body)
+	}
+}
+
+// ntfy rejects a JSON body over 8 KB, so characters such as '<' must not grow to \u003c.
+func TestPublishDoesNotInflateBody(t *testing.T) {
+	message := strings.Repeat("<&>", 4096/3)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if len(raw) > 8192 {
+			t.Errorf("body has %d bytes, more than ntfy accepts", len(raw))
+		}
+		var got Message
+		if err := json.Unmarshal(raw, &got); err != nil || got.Message != message {
+			t.Errorf("message changed on the way (err = %v)", err)
+		}
+		_, _ = io.WriteString(w, `{"id":"abc"}`)
+	}))
+	defer srv.Close()
+	if _, err := NewClient(srv.URL, "", "ua").Publish(context.Background(), &Message{Topic: "t", Message: message}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPublishNothingSent(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close() // nothing listens on this address anymore
+	_, err := NewClient(srv.URL, "", "ua").Publish(context.Background(), &Message{Topic: "t", Message: "m"})
+	var unanswered *UnansweredError
+	if err == nil || errors.As(err, &unanswered) || !strings.Contains(err.Error(), "nothing was sent") {
+		t.Errorf("err = %v, want one that says nothing was sent", err)
+	}
+}
+
+func TestPublishTimeout(t *testing.T) {
+	received := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		close(received)
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-received
+		cancel()
+	}()
+	_, err := NewClient(srv.URL, "", "ua").Publish(ctx, &Message{Topic: "t", Message: "m"})
+	var unanswered *UnansweredError
+	if !errors.As(err, &unanswered) || !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want *UnansweredError", err)
+	}
+}
+
+func TestStatusErrorMaybeSent(t *testing.T) {
+	for _, tt := range []struct {
+		status, code int
+		want         bool
+	}{
+		{400, 40004, false},
+		{429, 0, false},
+		{500, 50001, true},
+		{502, 0, true},
+		{503, 0, true}, // from a gateway, which may have lost the answer
+		{503, 50301, false},
+		{504, 0, true},
+		{507, 0, true},
+		{507, 50701, false},
+	} {
+		se := &StatusError{Status: tt.status, Code: tt.code}
+		if got := se.MaybeSent(); got != tt.want {
+			t.Errorf("MaybeSent() for %d/%d = %v, want %v", tt.status, tt.code, got, tt.want)
+		}
+		if tt.want && strings.Contains(se.Error(), "try again") {
+			t.Errorf("%q advises a retry although the notification may have been sent", se.Error())
+		}
+	}
+}
+
+// Everything that fails before there is a connection cannot have sent anything.
+func TestPublishTLSFailure(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("the request reached the server")
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.StartTLS() // with a certificate that the client does not trust
+	defer srv.Close()
+	_, err := NewClient(srv.URL, "", "ua").Publish(context.Background(), &Message{Topic: "t", Message: "m"})
+	if err == nil || !strings.Contains(err.Error(), "nothing was sent") {
+		t.Errorf("err = %v, want one that says nothing was sent", err)
+	}
+}
+
+// A server that hangs up without reading the request leaves it open how much it received.
+func TestPublishConnectionClosedEarly(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	_, err = NewClient("http://"+listener.Addr().String(), "", "ua").Publish(context.Background(), &Message{Topic: "t", Message: "m"})
+	var unanswered *UnansweredError
+	if !errors.As(err, &unanswered) {
+		t.Errorf("err = %v, want *UnansweredError", err)
 	}
 }
 
@@ -93,6 +210,7 @@ func TestPublishErrors(t *testing.T) {
 		{
 			name: "rate limited",
 			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Retry-After", "90")
 				w.WriteHeader(http.StatusTooManyRequests)
 				_, _ = io.WriteString(w, `{"error":"private-topic rate limit reached"}`)
 			},
@@ -100,6 +218,9 @@ func TestPublishErrors(t *testing.T) {
 				var se *StatusError
 				if !errors.As(err, &se) || se.Status != http.StatusTooManyRequests {
 					t.Fatalf("err = %v, want *StatusError 429", err)
+				}
+				if se.RetryAfter != 90*time.Second || !strings.Contains(err.Error(), "try again in 1m30s") {
+					t.Errorf("RetryAfter = %v, Error() = %q", se.RetryAfter, err.Error())
 				}
 				if strings.Contains(err.Error(), "private-topic") {
 					t.Error("error contains the private topic")
@@ -142,8 +263,48 @@ func TestPublishErrors(t *testing.T) {
 				if se.Link != "" || strings.Contains(err.Error(), "evil") {
 					t.Errorf("foreign link kept: %q", err.Error())
 				}
-				if strings.Contains(err.Error(), "rejected") || !strings.Contains(err.Error(), "try again") {
+				if strings.Contains(err.Error(), "rejected") || !strings.Contains(err.Error(), "server error") {
 					t.Errorf("Error() = %q", err.Error())
+				}
+			},
+		},
+		{
+			name: "link to a topic dropped",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"code":40000,"error":"x","link":"https://ntfy.sh/private-topic"}`)
+			},
+			check: func(t *testing.T, err error) {
+				if err == nil || strings.Contains(err.Error(), "private-topic") {
+					t.Errorf("err = %v, want one without the topic URL", err)
+				}
+			},
+		},
+		{
+			name: "oversized body after 200",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, `{"id":"abc","message":"`+strings.Repeat("x", maxResponseBytes)+`"}`)
+			},
+			check: func(t *testing.T, err error) {
+				var ue *UnreadableError
+				if !errors.As(err, &ue) {
+					t.Errorf("err = %v, want *UnreadableError", err)
+				}
+			},
+		},
+		{
+			name: "connection dropped without an answer",
+			handler: func(_ http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				panic(http.ErrAbortHandler)
+			},
+			check: func(t *testing.T, err error) {
+				var ue *UnansweredError
+				if !errors.As(err, &ue) {
+					t.Fatalf("err = %v, want *UnansweredError", err)
+				}
+				if strings.Contains(err.Error(), "http://") {
+					t.Errorf("error repeats the request URL: %v", err)
 				}
 			},
 		},

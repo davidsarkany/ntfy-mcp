@@ -62,6 +62,15 @@ func Load(getenv func(string) string) (*Config, error) {
 		errs = append(errs, fmt.Errorf("MCP_AUTH_TOKEN must be at least %d characters long; generate one with: openssl rand -hex 32", minAuthTokenLength))
 	}
 
+	// An HTTP header cannot carry control characters, and clients encode non-ASCII characters in
+	// different ways. Such a token would only show up as requests that keep failing.
+	if !printableASCII(cfg.AuthToken) {
+		errs = append(errs, errors.New("MCP_AUTH_TOKEN contains a line break, a byte order mark or another character that is not printable ASCII"))
+	}
+	if !printableASCII(cfg.NtfyToken) {
+		errs = append(errs, errors.New("NTFY_AUTH_TOKEN contains a line break, a byte order mark or another character that is not printable ASCII"))
+	}
+
 	allowHTTP, err := parseBool(getenv("NTFY_ALLOW_HTTP"))
 	if err != nil {
 		errs = append(errs, fmt.Errorf("NTFY_ALLOW_HTTP: %w", err))
@@ -139,6 +148,15 @@ func parseNtfyBaseURL(raw string, allowHTTP bool) (string, error) {
 		return "", errors.New("NTFY_BASE_URL must use https:// (plain http is only allowed for localhost, or with NTFY_ALLOW_HTTP=true on a private network)")
 	}
 	return strings.TrimRight(raw, "/"), nil
+}
+
+func printableASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] < ' ' || s[i] > '~' {
+			return false
+		}
+	}
+	return true
 }
 
 func isLoopbackHost(host string) bool {

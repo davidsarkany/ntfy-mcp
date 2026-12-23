@@ -9,6 +9,8 @@ assistants send push notifications to your phone through [ntfy](https://ntfy.sh)
 
 - One tool, `ntfy_publish_message`, with titles, priorities, tags, Markdown, click URLs, icons,
   attachments, scheduled delivery, message updates and action buttons.
+- Honest about uncertain deliveries: when ntfy does not answer, the result says that the notification
+  may have arrived, instead of inviting a blind retry.
 - Self-hosted: a ~20 MB distroless Docker image (amd64 and arm64) that runs behind your own
   reverse proxy and authenticates clients with a bearer token.
 - Stateless: it stores nothing; ntfy keeps the messages.
@@ -31,7 +33,7 @@ assistants send push notifications to your phone through [ntfy](https://ntfy.sh)
 
 | Parameter | Description |
 | --- | --- |
-| `message` | Notification body, at most 4096 bytes |
+| `message` | Notification body, at most 4096 bytes; must not be blank |
 | `topic` | Target topic; defaults to `NTFY_DEFAULT_TOPIC`. Must be an allowed topic |
 | `title` | Notification title |
 | `priority` | 1 (min) … 3 (default) … 5 (max/urgent) |
@@ -39,10 +41,35 @@ assistants send push notifications to your phone through [ntfy](https://ntfy.sh)
 | `markdown` | Render the body as Markdown |
 | `click` | URL opened when the notification is tapped (`https:`, `mailto:`, `tel:` or `geo:`) |
 | `icon` | `https://` URL of a JPEG or PNG icon |
-| `attach`, `filename` | `https://` URL of a file to attach, and its display name |
-| `delay` | Scheduled delivery, e.g. `30m`, `2h`, `tomorrow 9am` or a Unix timestamp |
-| `sequence_id` | Update or replace an earlier message; every result returns the `sequence_id` to use |
+| `attach`, `filename` | `https://` URL of a file to attach, and its display name (only together with `attach`) |
+| `delay` | Scheduled delivery, e.g. `30m`, `2h`, `tomorrow 9am`, an RFC 3339 time¹ or a Unix timestamp; ntfy allows 10 seconds to 3 days by default |
+| `timezone` | IANA time zone for a `delay` such as `tomorrow 9am`, e.g. `Europe/Budapest`¹; without it the ntfy server's own zone applies |
+| `sequence_id` | Update an earlier message with the `sequence_id` from its result² |
 | `actions` | Up to 3 buttons: `view` opens a URL, `copy` copies a value to the clipboard |
+
+¹ Needs ntfy v2.29 or newer. Older servers ignore `timezone`, which shows in the
+delivery time of the result.
+
+² Needs ntfy v2.16 or newer. ntfy keeps both messages; its
+[Android and web apps](https://docs.ntfy.sh/publish/#updating-deleting-notifications) then show the
+new one in place of the old one. The iOS app does not support this.
+
+A successful call returns a short text and the same data as structured content:
+
+| Field | Description |
+| --- | --- |
+| `status` | `sent`, `scheduled`, or `unconfirmed`: ntfy accepted the message but its answer was unreadable, so it was most likely sent and must not be resent |
+| `id` | ntfy message ID; missing when `unconfirmed` |
+| `sequence_id` | Pass it to a later call to update this message; missing when the ntfy server does not support updates |
+| `scheduled_for` | Delivery time of a `scheduled` message, in the requested time zone or UTC |
+
+An error says so when the notification may have been sent anyway, for example after a timeout. A
+retry can then deliver it twice; ntfy has no way to prevent that. The error includes a `sequence_id`
+that at least lets the Android and web apps show the retry in place of the first notification.
+Rate-limit errors say how long to wait when ntfy tells.
+
+ntfy also limits the whole request, by default to 8 KB, so a long message combined with long URLs or
+many quotes and line breaks can be rejected although each field is within its limit.
 
 Intentionally left out: email, phone call, `http` and `broadcast` actions, reading or deleting
 messages, and interactive confirmation (elicitation).
@@ -60,9 +87,10 @@ messages, and interactive confirmation (elicitation).
 - The image is distroless and runs as a non-root user; the compose file also makes the container
   read-only, drops all Linux capabilities and publishes the port on `127.0.0.1` only.
 
-**Client support:** Claude Code and Claude Desktop (via `mcp-remote`) can send the bearer token.
-Custom connectors on claude.ai and in the Claude mobile apps require OAuth, which this server
-deliberately does not implement.
+**Client support:** any MCP client that can send a fixed `Authorization` header works, among them
+Claude Code, Claude Desktop (via `mcp-remote`) and
+[custom connectors](https://claude.com/docs/connectors/custom/add-unlisted#authenticate-with-request-headers) on claude.ai. OAuth is
+deliberately not implemented.
 
 ## Quick start
 
@@ -109,14 +137,14 @@ a commented template. Secrets can also be read from a file by appending `_FILE` 
 | Variable | Required | Description |
 | --- | --- | --- |
 | `MCP_AUTH_TOKEN` | yes | Bearer token clients must send; at least 32 characters |
-| `NTFY_DEFAULT_TOPIC` | yes¹ | Topic used when a call names none |
+| `NTFY_DEFAULT_TOPIC` | yes³ | Topic used when a call names none |
 | `NTFY_ALLOWED_TOPICS` | no | Comma-separated list of additional allowed topics |
 | `NTFY_BASE_URL` | no | ntfy server URL; defaults to `https://ntfy.sh` |
 | `NTFY_AUTH_TOKEN` | no | ntfy access token, sent as `Authorization: Bearer …` |
 | `NTFY_ALLOW_HTTP` | no | `true` allows a plain `http://` `NTFY_BASE_URL`, e.g. an ntfy container on a private Docker network |
 | `LISTEN_ADDR` | no | Listen address inside the container; defaults to `:8080` |
 
-¹ At least one of `NTFY_DEFAULT_TOPIC` and `NTFY_ALLOWED_TOPICS` must be set.
+³ At least one of `NTFY_DEFAULT_TOPIC` and `NTFY_ALLOWED_TOPICS` must be set.
 
 On ntfy.sh, topics are public: anyone who knows a topic name can read and publish to it. Treat
 the topic name like a password and use a long random one. ntfy.sh rate-limits by client IP
@@ -162,6 +190,9 @@ claude mcp add --transport http ntfy https://mcp.example.com/mcp \
   --header "Authorization: Bearer <MCP_AUTH_TOKEN>"
 ```
 
+**claude.ai:** add a custom connector with the endpoint URL and, under *Request headers*, the header
+`Authorization` with the value `Bearer <MCP_AUTH_TOKEN>`.
+
 **Claude Desktop** (`claude_desktop_config.json`, via [`mcp-remote`](https://www.npmjs.com/package/mcp-remote)):
 
 ```json
@@ -194,11 +225,12 @@ For a stable setup, pin a release tag (for example `ghcr.io/davidsarkany/ntfy-mc
 
 ## Development
 
-Requires Go 1.25 or newer.
+Requires Go 1.25 or newer, or only Docker:
 
 ```bash
 go test ./...      # unit tests and end-to-end tests (fake ntfy server, real MCP client)
 go vet ./...
+docker run --rm -v "$PWD:/src" -w /src golang:1.27 go test -race ./...   # without a local Go
 MCP_AUTH_TOKEN=$(openssl rand -hex 32) NTFY_DEFAULT_TOPIC=my-test-topic go run ./cmd/ntfy-mcp
 docker build -f build/package/Dockerfile -t ntfy-mcp .
 ```
@@ -217,7 +249,8 @@ deployments/        Docker Compose file and .env template
 ```
 
 Every push and pull request runs `gofmt`, `go vet`, the tests with the race detector and
-`govulncheck`, then builds the image. Pushes to `main` and version tags also publish it.
+`govulncheck`, repeats the tests with the oldest supported Go, then builds the image and checks
+that an amd64 container of it becomes healthy. Pushes to `main` and version tags also publish it.
 To release, tag a commit and push the tag:
 
 ```bash
