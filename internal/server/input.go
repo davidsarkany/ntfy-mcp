@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -18,6 +19,7 @@ const (
 	maxTagChars       = 64
 	maxFilenameChars  = 255
 	maxDelayChars     = 64
+	maxTimezoneChars  = 64
 	maxActions        = 3
 	maxLabelChars     = 40
 	maxCopyValueChars = 1024
@@ -35,14 +37,15 @@ type publishInput struct {
 	Topic      string   `json:"topic,omitempty" jsonschema:"Target topic; defaults to the configured default topic"`
 	Title      string   `json:"title,omitempty" jsonschema:"Notification title"`
 	Priority   int      `json:"priority,omitempty" jsonschema:"1 = min, 3 = default, 5 = max/urgent"`
-	Tags       []string `json:"tags,omitempty" jsonschema:"Tags; emoji shortcodes like 'warning' render as emoji"`
+	Tags       []string `json:"tags,omitempty" jsonschema:"Up to 10 tags; emoji shortcodes like 'warning' render as emoji"`
 	Markdown   bool     `json:"markdown,omitempty" jsonschema:"Render the body as Markdown"`
 	Click      string   `json:"click,omitempty" jsonschema:"URL opened when the notification is tapped (https:, mailto:, tel: or geo:)"`
 	Icon       string   `json:"icon,omitempty" jsonschema:"https URL of a JPEG or PNG icon"`
 	Attach     string   `json:"attach,omitempty" jsonschema:"https URL of a file to attach"`
-	Filename   string   `json:"filename,omitempty" jsonschema:"Display name for the attachment"`
-	Delay      string   `json:"delay,omitempty" jsonschema:"Schedule delivery, e.g. '30m', '2h', 'tomorrow 9am', or a Unix timestamp"`
-	SequenceID string   `json:"sequence_id,omitempty" jsonschema:"Reuse the sequence_id of an earlier message to update or replace it"`
+	Filename   string   `json:"filename,omitempty" jsonschema:"Display name of the attached file; only together with attach"`
+	Delay      string   `json:"delay,omitempty" jsonschema:"Schedule delivery, normally 10 seconds to 3 days ahead: a duration ('30m', '2h'), a time ('tomorrow 9am'; set timezone too), an RFC 3339 time, or a Unix timestamp"`
+	Timezone   string   `json:"timezone,omitempty" jsonschema:"IANA time zone for a delay like 'tomorrow 9am', e.g. 'Europe/Budapest'; without it the ntfy server's own zone applies, often UTC. ntfy servers before v2.29 ignore it, so check the delivery time in the result"`
+	SequenceID string   `json:"sequence_id,omitempty" jsonschema:"Set it to the sequence_id of an earlier message to update that message. The ntfy apps for Android and web then replace the notification; iOS does not support this"`
 	Actions    []action `json:"actions,omitempty" jsonschema:"Up to 3 buttons: 'view' opens a URL, 'copy' copies text to the clipboard"`
 }
 
@@ -52,6 +55,29 @@ type action struct {
 	URL    string `json:"url,omitempty" jsonschema:"For 'view': URL to open (https:, mailto:, tel: or geo:)"`
 	Value  string `json:"value,omitempty" jsonschema:"For 'copy': text copied to the clipboard"`
 	Clear  bool   `json:"clear,omitempty" jsonschema:"Dismiss the notification after tapping"`
+}
+
+// publishOutput is the structured result of a call that did not fail. It never names the topic.
+type publishOutput struct {
+	Status       string `json:"status" jsonschema:"'sent', 'scheduled', or 'unconfirmed' (most likely sent, but the answer of ntfy was unreadable; do not resend)"`
+	ID           string `json:"id,omitempty" jsonschema:"Message ID; missing when unconfirmed"`
+	SequenceID   string `json:"sequence_id,omitempty" jsonschema:"Pass it to a later call to update this message; missing when the ntfy server does not support updates"`
+	ScheduledFor string `json:"scheduled_for,omitempty" jsonschema:"RFC 3339 delivery time of a scheduled message"`
+}
+
+const (
+	statusSent        = "sent"
+	statusScheduled   = "scheduled"
+	statusUnconfirmed = "unconfirmed"
+)
+
+func publishOutputSchema() (*jsonschema.Schema, error) {
+	s, err := jsonschema.For[publishOutput](nil)
+	if err != nil {
+		return nil, err
+	}
+	s.Properties["status"].Enum = []any{statusSent, statusScheduled, statusUnconfirmed}
+	return s, nil
 }
 
 // publishInputSchema is the schema inferred from publishInput, tightened with the limits that
@@ -67,7 +93,8 @@ func publishInputSchema() (*jsonschema.Schema, error) {
 		return nil, errors.New("unexpected inferred schema for tags/actions")
 	}
 
-	p["message"].MinLength = ptr(1)
+	// The limit is in bytes, which JSON Schema cannot express; no valid message has more characters.
+	p["message"].MinLength, p["message"].MaxLength = ptr(1), ptr(maxMessageBytes)
 	p["topic"].Pattern = ntfy.TopicPattern
 	p["title"].MaxLength = ptr(maxTitleChars)
 	p["priority"].Minimum, p["priority"].Maximum = ptr(1.0), ptr(5.0)
@@ -78,6 +105,7 @@ func publishInputSchema() (*jsonschema.Schema, error) {
 	p["attach"].Pattern, p["attach"].MaxLength = "^https://", ptr(maxURLChars)
 	p["filename"].MaxLength = ptr(maxFilenameChars)
 	p["delay"].MaxLength = ptr(maxDelayChars)
+	p["timezone"].MaxLength = ptr(maxTimezoneChars)
 	p["sequence_id"].Pattern = ntfy.TopicPattern
 	p["actions"].MaxItems = ptr(maxActions)
 	act.Properties["action"].Enum = []any{"view", "copy"}
@@ -90,8 +118,9 @@ func publishInputSchema() (*jsonschema.Schema, error) {
 // validateInput enforces every rule, independently of the schema.
 func validateInput(in *publishInput) error {
 	switch {
-	case in.Message == "":
-		return errors.New("message must not be empty")
+	case strings.TrimSpace(in.Message) == "":
+		// ntfy trims the message and would send the word "triggered" instead.
+		return errors.New("message must not be empty or only whitespace")
 	case len(in.Message) > maxMessageBytes:
 		return fmt.Errorf("message is longer than %d bytes", maxMessageBytes)
 	case in.Topic != "" && !ntfy.ValidTopic(in.Topic):
@@ -104,8 +133,13 @@ func validateInput(in *publishInput) error {
 		return fmt.Errorf("at most %d tags are allowed", maxTags)
 	case utf8.RuneCountInString(in.Filename) > maxFilenameChars:
 		return fmt.Errorf("filename is longer than %d characters", maxFilenameChars)
+	case in.Filename != "" && in.Attach == "":
+		// ntfy would treat the message text as the content of a file with this name.
+		return errors.New("filename needs attach: it is the display name of the attached file")
 	case utf8.RuneCountInString(in.Delay) > maxDelayChars:
 		return fmt.Errorf("delay is longer than %d characters", maxDelayChars)
+	case utf8.RuneCountInString(in.Timezone) > maxTimezoneChars:
+		return fmt.Errorf("timezone is longer than %d characters", maxTimezoneChars)
 	case in.SequenceID != "" && !ntfy.ValidTopic(in.SequenceID):
 		return errors.New("sequence_id must be 1-64 letters, digits, '-' or '_'")
 	case len(in.Actions) > maxActions:

@@ -9,7 +9,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -17,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -33,6 +33,12 @@ const shutdownTimeout = ntfy.RequestTimeout + 5*time.Second
 var version = "dev"
 
 func main() {
+	if version == "dev" {
+		// "go install ...@v1.2.3" records the module version instead.
+		if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+			version = strings.TrimPrefix(info.Main.Version, "v")
+		}
+	}
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "healthcheck":
@@ -47,14 +53,18 @@ func main() {
 	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(logger); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// After the first signal, restore the default handling: a second one ends the process at once.
+	context.AfterFunc(ctx, stop)
+	if err := run(ctx, os.Getenv, logger); err != nil {
 		logger.Error(err.Error())
 		os.Exit(1)
 	}
 }
 
-func run(logger *slog.Logger) error {
-	cfg, err := config.Load(os.Getenv)
+// run serves until ctx is done, then shuts down gracefully.
+func run(ctx context.Context, getenv func(string) string, logger *slog.Logger) error {
+	cfg, err := config.Load(getenv)
 	if err != nil {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
@@ -65,29 +75,30 @@ func run(logger *slog.Logger) error {
 	}
 
 	srv := &http.Server{
-		Addr:              cfg.ListenAddr,
 		Handler:           handler,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	listenErr := make(chan error, 1)
-	go func() { listenErr <- srv.ListenAndServe() }()
+	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", cfg.ListenAddr)
+	if err != nil {
+		return err
+	}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(listener) }()
 	logger.Info("ntfy-mcp started",
 		"version", version,
-		"addr", cfg.ListenAddr,
+		"addr", listener.Addr().String(),
 		"ntfy_host", hostOf(cfg.NtfyBaseURL),
 		"topics", len(cfg.AllowedTopics),
 		"ntfy_token", cfg.NtfyToken != "",
 	)
 
 	select {
-	case err := <-listenErr:
+	case err := <-serveErr:
 		return err
 	case <-ctx.Done():
 	}
@@ -98,10 +109,7 @@ func run(logger *slog.Logger) error {
 	// Kubernetes terminationGracePeriodSeconds) above this.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+	return srv.Shutdown(shutdownCtx)
 }
 
 // healthcheck asks the running server's /healthz endpoint (used by the Docker HEALTHCHECK,
